@@ -312,6 +312,14 @@ def main():
             socketserver.TCPServer.server_bind(self)
             self.server_name, self.server_port = self.server_address[:2]
 
+        def handle_error(self, request, client_address):
+            # A client that went away (a health probe that timed out and
+            # reset its connection) is not an error worth a traceback on
+            # stderr; anything else still is.
+            if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+                return
+            super().handle_error(request, client_address)
+
     server = Server((host, port), Handler)
     log("INFO", "listening on %s:%d" % (host, server.server_address[1]))
     if CHAOS:
