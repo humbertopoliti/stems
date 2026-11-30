@@ -1682,3 +1682,220 @@ fn before_setup_on_a_docker_stem_resolves() {
     assert_eq!(v["stems"]["d"]["build"]["before_setup"], true);
     assert!(v["stems"]["e"]["build"].get("before_setup").is_none());
 }
+
+// ---------------------------------------------------------------------------
+// Workspace `health:` defaults and `health.healthy_interval`
+// ---------------------------------------------------------------------------
+
+const HEALTH_DEFAULTS: &str = r#"
+health: { interval: 500ms, healthy_interval: 30s, timeout: 3s, retries: 5, start_period: 4s, start_timeout: 90s }
+stems:
+  own:
+    type: process
+    command: x
+    health: { type: tcp, port: 1, interval: 100ms, healthy_interval: 10s, timeout: 200ms, retries: 1, start_period: 1s, start_timeout: 7s }
+  partial:
+    type: process
+    command: x
+    health: { type: tcp, port: 2, retries: 2 }
+  bare:
+    type: process
+    command: x
+  db:
+    type: docker
+    image: postgres:16
+  ext:
+    type: external
+    health: { type: tcp, port: 3 }
+  unchecked:
+    type: external
+"#;
+
+#[test]
+fn health_cadence_is_stem_then_workspace_then_built_in() {
+    use stems_config::Dur;
+    let ms = Dur::from_millis;
+    let s = Dur::from_secs;
+    let ws = Ws::new(&[("stems.yaml", HEALTH_DEFAULTS)]);
+    let r = ws.load();
+    assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+    let h = |n: &str| r.workspace.stem(n).unwrap().health.clone().unwrap();
+    // The stem's own fields win.
+    let own = h("own");
+    assert_eq!(
+        (own.interval, own.healthy_interval, own.timeout),
+        (ms(100), Some(s(10)), ms(200))
+    );
+    assert_eq!(
+        (own.retries, own.start_period, own.start_timeout),
+        (1, s(1), s(7))
+    );
+    // Field by field: what the stem leaves unset comes from the workspace.
+    let partial = h("partial");
+    assert_eq!(partial.retries, 2);
+    assert_eq!(
+        (partial.interval, partial.healthy_interval, partial.timeout),
+        (ms(500), Some(s(30)), s(3))
+    );
+    assert_eq!((partial.start_period, partial.start_timeout), (s(4), s(90)));
+    // No `health:` at all: the default probe of the kind, workspace cadence.
+    for (name, kind) in [("bare", "process"), ("db", "docker")] {
+        let x = h(name);
+        assert_eq!(serde_json::to_value(x.kind).unwrap(), kind, "{name}");
+        assert_eq!(
+            (x.interval, x.healthy_interval, x.timeout, x.retries),
+            (ms(500), Some(s(30)), s(3), 5),
+            "{name}"
+        );
+        assert_eq!((x.start_period, x.start_timeout), (s(4), s(90)), "{name}");
+    }
+    // An external stem with a check too; one without stays unchecked.
+    let ext = h("ext");
+    assert_eq!((ext.interval, ext.healthy_interval), (ms(500), Some(s(30))));
+    assert!(r.workspace.stem("unchecked").unwrap().health.is_none());
+}
+
+#[test]
+fn without_a_workspace_health_block_the_built_in_defaults_apply() {
+    use stems_config::Dur;
+    let ws = Ws::new(&[(
+        "stems.yaml",
+        "stems:\n  a: { type: process, command: x }\n  b: { type: process, command: x, health: { type: tcp, port: 1, healthy_interval: 1s } }\n",
+    )]);
+    let r = ws.load();
+    let a = r.workspace.stem("a").unwrap().health.clone().unwrap();
+    assert_eq!(a.interval, Dur::from_secs(2));
+    assert_eq!(a.healthy_interval, None);
+    assert_eq!((a.timeout, a.retries), (Dur::from_secs(1), 3));
+    // Unset, `healthy_interval` is not in the resolved JSON; shorter than
+    // `interval` is allowed.
+    let v = serde_json::to_value(&r.workspace).unwrap();
+    assert!(v["stems"]["a"]["health"].get("healthy_interval").is_none());
+    assert_eq!(v["stems"]["b"]["health"]["healthy_interval"], "1s");
+    assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+}
+
+#[test]
+fn workspace_health_defaults_merge_from_the_local_file_and_a_configuration() {
+    use stems_config::Dur;
+    let base = "health: { interval: 500ms, retries: 5 }\nconfigurations:\n  quiet: { health: { healthy_interval: 1m, retries: 9 } }\nstems:\n  a: { type: process, command: x }\n  b: { type: process, command: x, health: { type: tcp, port: 1, healthy_interval: 5s } }\n";
+    // The local overlay adds a field and keeps the others; a stem's own
+    // value still wins; `~` removes a field (back to the built-in default).
+    let ws = Ws::new(&[
+        ("stems.yaml", base),
+        (
+            "stems.local.yaml",
+            "health: { healthy_interval: 30s, retries: ~ }\n",
+        ),
+    ]);
+    let r = ws.load();
+    let h = |r: &Resolved, n: &str| r.workspace.stem(n).unwrap().health.clone().unwrap();
+    let a = h(&r, "a");
+    assert_eq!(a.interval, Dur::from_millis(500));
+    assert_eq!(a.healthy_interval, Some(Dur::from_secs(30)));
+    assert_eq!(a.retries, 3);
+    assert_eq!(h(&r, "b").healthy_interval, Some(Dur::from_secs(5)));
+    // A configuration sets it too; the local file wins over it.
+    let ws = Ws::new(&[
+        ("stems.yaml", base),
+        ("stems.local.yaml", "configuration: quiet\n"),
+    ]);
+    let r = ws.load();
+    let a = h(&r, "a");
+    assert_eq!(a.healthy_interval, Some(Dur::from_secs(60)));
+    assert_eq!((a.interval, a.retries), (Dur::from_millis(500), 9));
+    let ws = Ws::new(&[
+        ("stems.yaml", base),
+        (
+            "stems.local.yaml",
+            "configuration: quiet\nhealth: { healthy_interval: 2m }\n",
+        ),
+    ]);
+    let a = h(&ws.load(), "a");
+    assert_eq!(a.healthy_interval, Some(Dur::from_secs(120)));
+    assert_eq!(a.retries, 9);
+}
+
+#[test]
+fn workspace_health_defaults_come_through_include_and_extends() {
+    use stems_config::Dur;
+    let ws = Ws::new(&[
+        (
+            "stems.yaml",
+            "extends: base.yaml\ninclude: [more.yaml]\nhealth: { retries: 7 }\nstems:\n  a: { type: process, command: x }\n",
+        ),
+        ("base.yaml", "health: { interval: 250ms, retries: 1 }\n"),
+        ("more.yaml", "health: { healthy_interval: 20s }\n"),
+    ]);
+    let a = ws
+        .load()
+        .workspace
+        .stem("a")
+        .unwrap()
+        .health
+        .clone()
+        .unwrap();
+    assert_eq!(a.interval, Dur::from_millis(250));
+    assert_eq!(a.healthy_interval, Some(Dur::from_secs(20)));
+    assert_eq!(a.retries, 7);
+}
+
+#[test]
+fn workspace_health_rejects_unknown_and_probe_keys() {
+    for (yaml, key) in [
+        ("health: { intervall: 5s }", "intervall"),
+        // Only cadence and thresholds: a probe is a stem's own business.
+        ("health: { type: tcp }", "type"),
+        ("health: { url: 'http://x' }", "url"),
+    ] {
+        let ws = Ws::new(&[(
+            "stems.yaml",
+            &*format!("{yaml}\nstems:\n  a: {{ type: process, command: x }}\n"),
+        )]);
+        let e = load(ws.opts()).unwrap_err();
+        assert_eq!(e.errors[0].code, codes::SCHEMA_INVALID, "{yaml}");
+        assert!(
+            e.errors[0].message.contains(key),
+            "{yaml}: {}",
+            e.errors[0].message
+        );
+    }
+    // Type errors too.
+    let ws = Ws::new(&[(
+        "stems.yaml",
+        "stems:\n  a: { type: process, command: x, health: { healthy_interval: soon } }\n",
+    )]);
+    let e = load(ws.opts()).unwrap_err();
+    assert_eq!(e.errors[0].code, codes::SCHEMA_INVALID);
+    assert_eq!(
+        e.errors[0].path.as_ref().unwrap().to_string(),
+        "stems.a.health"
+    );
+}
+
+#[test]
+fn a_variant_sets_healthy_interval_and_inherits_the_workspace_defaults() {
+    use stems_config::Dur;
+    let ws = Ws::new(&[(
+        "stems.yaml",
+        "health: { healthy_interval: 30s, retries: 6 }\nstems:\n  a:\n    type: process\n    command: x\n    health: { type: tcp, port: 1, interval: 1s }\n    variant: quiet\n    variants:\n      quiet: { health: { healthy_interval: 2m } }\n      plain: { env: { A: '1' } }\n",
+    )]);
+    let a = ws.load().workspace.stem("a").unwrap().clone();
+    let h = a.health.unwrap();
+    assert_eq!(h.interval, Dur::from_secs(1));
+    assert_eq!(h.healthy_interval, Some(Dur::from_secs(120)));
+    assert_eq!(h.retries, 6);
+    let ws = Ws::new(&[(
+        "stems.yaml",
+        "health: { healthy_interval: 30s }\nstems:\n  a:\n    type: process\n    command: x\n    variant: plain\n    variants:\n      quiet: { health: { healthy_interval: 2m } }\n      plain: { env: { A: '1' } }\n",
+    )]);
+    let h = ws
+        .load()
+        .workspace
+        .stem("a")
+        .unwrap()
+        .health
+        .clone()
+        .unwrap();
+    assert_eq!(h.healthy_interval, Some(Dur::from_secs(30)));
+}

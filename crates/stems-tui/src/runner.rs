@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 
 use crate::actions::{ACTION_TIMEOUT, MenuEntry};
 use crate::model::{Cmd, LogSubscription, Model, Msg, Outcome, RpcResult, SignalKind};
+use crate::pacing::{Class, Pacer, Pacing, Step};
 use crate::prefs::Clipboard;
 use crate::script::{Token, WaitFor};
 use crate::update::{DETAIL_EVENTS, init, update};
@@ -55,10 +56,13 @@ pub async fn exec(client: &Client, cmd: &Cmd) -> Option<Msg> {
         | Cmd::OpenEditor { .. } => {
             return None;
         }
+        // On a connection of its own: an action may run for minutes (`up`,
+        // `restart`), and the status refreshes and the views' loads on the
+        // client's connection must not wait for it.
         Cmd::Action(a) => Msg::Rpc(RpcResult::Action {
             action: a.clone(),
             result: client
-                .call_with_timeout::<Value>(
+                .call_detached::<Value>(
                     a.method(),
                     a.params_with_env(&caller_env()),
                     ACTION_TIMEOUT,
@@ -260,10 +264,15 @@ async fn run_editor(editor: &str, dir: &str, interactive: bool) -> Result<(), St
             .stdout(Stdio::null())
             .stderr(Stdio::null());
     }
-    let st = cmd
-        .status()
-        .await
-        .map_err(|e| format!("cannot run {editor}: {e}"))?;
+    let child = {
+        let _fork = stems_core::spawn::fork_lock();
+        cmd.spawn()
+    };
+    let st = match child {
+        Ok(mut c) => c.wait().await,
+        Err(e) => Err(e),
+    }
+    .map_err(|e| format!("cannot run {editor}: {e}"))?;
     if st.success() {
         Ok(())
     } else {
@@ -738,8 +747,126 @@ fn spawn_input(tx: mpsc::UnboundedSender<Msg>, interactive: bool) -> tokio::task
     })
 }
 
+/// Counters of [`drive`], for its `drawn` hook.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LoopStats {
+    /// Frames drawn.
+    pub frames: u64,
+    /// Messages applied.
+    pub messages: u64,
+}
+
+/// The two queues of [`drive`].
+pub(crate) struct Queues {
+    /// Keys, mouse, resize, signals.
+    pub input: mpsc::UnboundedReceiver<Msg>,
+    /// Events, log records, RPC results.
+    pub background: mpsc::UnboundedReceiver<Msg>,
+}
+
+/// The dashboard loop over any backend: draw, wait for a message, apply
+/// it and the ones queued behind it as [`Pacer`] allows, draw again.
+///
+/// * `queues.input` is polled before `queues.background`, also between two
+///   messages of a batch.
+/// * `run` executes the commands of an `update` and returns the editor to
+///   open, if any; `suspend` opens it (with the dashboard suspended) and
+///   returns the codebase directory or why it failed.
+/// * `drawn` is called after every frame.
+pub(crate) async fn drive<B>(
+    term: &mut ratatui::Terminal<B>,
+    model: &mut Model,
+    queues: &mut Queues,
+    pacing: Pacing,
+    mut run: impl FnMut(Vec<Cmd>) -> Option<(String, String)>,
+    mut suspend: impl AsyncFnMut(String, String) -> Result<Result<String, String>, Error>,
+    mut drawn: impl FnMut(&Model, LoopStats),
+) -> Result<Outcome, Error>
+where
+    B: ratatui::backend::Backend,
+    B::Error: std::fmt::Display,
+{
+    let Queues { input, background } = queues;
+    let _ = run(init(model));
+    let mut tick = tokio::time::interval(Duration::from_millis(model.prefs.refresh_ms));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut pacer = Pacer::new(pacing);
+    let mut stats = LoopStats::default();
+    // The first frame is drawn before anything is applied.
+    let mut step = Step::Draw;
+    loop {
+        // What the step yields: a message to apply, or nothing (a frame was
+        // drawn, a queue was empty, the frame deadline passed).
+        let msg = match step {
+            Step::Draw => {
+                term.draw(|f| view(model, f)).map_err(io_err)?;
+                pacer.drew(Instant::now());
+                stats.frames += 1;
+                drawn(model, stats);
+                None
+            }
+            Step::Drain { input_only } => {
+                let next = match input.try_recv() {
+                    Ok(m) => Some(m),
+                    Err(_) if input_only => None,
+                    Err(_) => background.try_recv().ok(),
+                };
+                if next.is_none() {
+                    pacer.drained();
+                }
+                next
+            }
+            Step::Wait(deadline) => {
+                // Every batch and every frame ends here. On a current-thread
+                // runtime (the CLI's) the tasks reading the terminal and the
+                // daemon's streams only run when this one yields, and a
+                // `select!` with a ready branch does not: let them in first.
+                tokio::task::yield_now().await;
+                // A frame owed is drawn when due, whatever keeps arriving.
+                let due = async {
+                    match deadline {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    Some(m) = input.recv() => Some(m),
+                    () = due => None,
+                    // Before the background queue: a flood cannot starve it.
+                    _ = tick.tick() => Some(Msg::Tick),
+                    m = background.recv() => Some(m.unwrap_or(Msg::Disconnected)),
+                }
+            }
+        };
+        if let Some(msg) = msg {
+            let class = Class::of(&msg);
+            let cmds = update(model, msg);
+            stats.messages += 1;
+            pacer.applied(class, Instant::now());
+            let mut editor = run(cmds);
+            while let Some((stem, ed)) = editor.take() {
+                let result = suspend(stem.clone(), ed).await?;
+                term.clear().map_err(io_err)?;
+                pacer.invalidate();
+                let cmds = update(model, Msg::Rpc(RpcResult::Editor { stem, result }));
+                editor = run(cmds);
+            }
+            if let Some(o) = model.exit {
+                return Ok(o);
+            }
+        }
+        step = pacer.step(Instant::now());
+    }
+}
+
 /// Run the dashboard in the terminal until the user quits (or a signal /
 /// the daemon ends it). The terminal is restored on every exit path.
+///
+/// Messages are applied in batches and frames are paced
+/// ([`crate::pacing`]): a flood of log records and events costs a frame
+/// every [`crate::pacing::FRAME_INTERVAL`], not one per message, and input
+/// is applied and drawn ahead of any backlog.
 pub async fn run_terminal(
     client: Arc<Client>,
     mut model: Model,
@@ -749,11 +876,19 @@ pub async fn run_terminal(
     use ratatui::layout::Rect;
     use ratatui::{Terminal, TerminalOptions as TermOpts, Viewport};
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    // Background messages (events, logs, RPC results) and input (keys,
+    // mouse, resize, signals) have their own queue: see `drive`.
+    let (tx, background) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut queues = Queues {
+        input: input_rx,
+        background,
+    };
     forward_events(&client, tx.clone()).await?;
     let interactive = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
     let mouse = model.prefs.mouse && interactive;
-    let mut guard = crate::terminal::TerminalGuard::enter(mouse, interactive).map_err(io_err)?;
+    let mut guard =
+        Some(crate::terminal::TerminalGuard::enter(mouse, interactive).map_err(io_err)?);
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut term = if interactive {
         Terminal::new(backend).map_err(io_err)?
@@ -773,10 +908,10 @@ pub async fn run_terminal(
 
     // Input (only from a real terminal: reading /dev/tty from a background
     // process group would stop us with SIGTTIN).
-    let mut input = spawn_input(tx.clone(), interactive);
+    let mut input = spawn_input(input_tx.clone(), interactive);
     use tokio::signal::unix::SignalKind as K;
-    spawn_signal(K::terminate(), SignalKind::Terminate, tx.clone());
-    spawn_signal(K::hangup(), SignalKind::Hangup, tx.clone());
+    spawn_signal(K::terminate(), SignalKind::Terminate, input_tx.clone());
+    spawn_signal(K::hangup(), SignalKind::Hangup, input_tx.clone());
     // Without keyboard input nobody could answer the quit prompt: SIGINT
     // then acts like SIGTERM.
     let on_int = if interactive {
@@ -784,11 +919,12 @@ pub async fn run_terminal(
     } else {
         SignalKind::Terminate
     };
-    spawn_signal(K::interrupt(), on_int, tx.clone());
+    spawn_signal(K::interrupt(), on_int, input_tx.clone());
 
     let mut log_task: Option<tokio::task::JoinHandle<()>> = None;
     // `o` is returned and run after the batch, with the dashboard suspended.
-    let mut run = |cmds: Vec<Cmd>, client: &Arc<Client>, tx: &mpsc::UnboundedSender<Msg>| {
+    let run = |cmds: Vec<Cmd>| {
+        let (client, tx) = (&client, &tx);
         let mut editor: Option<(String, String)> = None;
         for cmd in cmds {
             match &cmd {
@@ -856,42 +992,35 @@ pub async fn run_terminal(
         }
         editor
     };
-    let _ = run(init(&mut model), &client, &tx);
-    let mut tick = tokio::time::interval(Duration::from_millis(model.prefs.refresh_ms));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut first = true;
-    let outcome = loop {
-        term.draw(|f| view(&model, f)).map_err(io_err)?;
-        if first && opts.panic_test {
+    // Suspend: stop reading keys, leave the alternate screen and raw mode,
+    // run the editor on the real terminal, then come back.
+    let suspend = async |stem: String, ed: String| {
+        input.abort();
+        let dir = codebase_dir(&client, &stem).await;
+        drop(guard.take());
+        let result = match dir {
+            Ok(dir) => run_editor(&ed, &dir, interactive).await.map(|()| dir),
+            Err(e) => Err(e),
+        };
+        guard = Some(crate::terminal::TerminalGuard::enter(mouse, interactive).map_err(io_err)?);
+        input = spawn_input(input_tx.clone(), interactive);
+        Ok(result)
+    };
+    let drawn = |_: &Model, stats: LoopStats| {
+        if stats.frames == 1 && opts.panic_test {
             panic!("{ENV_PANIC_TEST}=1: panicking after the first frame");
         }
-        first = false;
-        let msg = tokio::select! {
-            m = rx.recv() => match m { Some(m) => m, None => Msg::Disconnected },
-            _ = tick.tick() => Msg::Tick,
-        };
-        let cmds = update(&mut model, msg);
-        let mut editor = run(cmds, &client, &tx);
-        while let Some((stem, ed)) = editor.take() {
-            // Suspend: stop reading keys, leave the alternate screen and raw
-            // mode, run the editor on the real terminal, then come back.
-            input.abort();
-            let dir = codebase_dir(&client, &stem).await;
-            drop(guard);
-            let result = match dir {
-                Ok(dir) => run_editor(&ed, &dir, interactive).await.map(|()| dir),
-                Err(e) => Err(e),
-            };
-            guard = crate::terminal::TerminalGuard::enter(mouse, interactive).map_err(io_err)?;
-            term.clear().map_err(io_err)?;
-            input = spawn_input(tx.clone(), interactive);
-            let cmds = update(&mut model, Msg::Rpc(RpcResult::Editor { stem, result }));
-            editor = run(cmds, &client, &tx);
-        }
-        if let Some(o) = model.exit {
-            break o;
-        }
     };
+    let outcome = drive(
+        &mut term,
+        &mut model,
+        &mut queues,
+        Pacing::default(),
+        run,
+        suspend,
+        drawn,
+    )
+    .await;
     input.abort();
     if let Some(h) = log_task.take() {
         h.abort();
@@ -899,5 +1028,5 @@ pub async fn run_terminal(
     let _ = term.show_cursor();
     drop(term);
     drop(guard);
-    Ok(outcome)
+    outcome
 }

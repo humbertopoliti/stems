@@ -355,13 +355,15 @@ impl Check for DockerCheck {
 
 /// `docker buildx version` as `buildx v<x.y.z>`, `None` when it fails (44).
 async fn buildx_version() -> Option<String> {
+    let mut cmd = tokio::process::Command::new(stems_runtime::docker::docker_program());
+    cmd.args(["buildx", "version"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        tokio::process::Command::new(stems_runtime::docker::docker_program())
-            .args(["buildx", "version"])
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        stems_runtime::spawn::output(cmd),
     )
     .await
     .ok()?
@@ -1031,16 +1033,15 @@ impl Check for PortCheck {
 /// `git -C dir <args>` stdout (trimmed), `None` if it fails. Killed when the
 /// check times out.
 async fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
         .arg(dir)
         .args(args)
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .ok()?;
+        .kill_on_drop(true);
+    let out = stems_runtime::spawn::output(cmd).await.ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())

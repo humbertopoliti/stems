@@ -238,14 +238,40 @@ impl Client {
         params: impl Serialize,
         timeout: Duration,
     ) -> Result<T, Error> {
-        let method = method.into();
+        let mut conn = self.conn.lock().await;
+        self.request(&mut conn, method.into(), params, timeout)
+            .await
+    }
+
+    /// Call `method` on a connection of its own, closed afterwards: for a
+    /// call that may take long (`up`, `restart`, a script that waits).
+    /// Calls on one connection are answered one at a time, by the daemon
+    /// too, so [`Client::call`] would keep every other call of this client
+    /// waiting until the long one returns.
+    pub async fn call_detached<T: DeserializeOwned>(
+        &self,
+        method: impl Into<Method>,
+        params: impl Serialize,
+        timeout: Duration,
+    ) -> Result<T, Error> {
+        let mut conn = open(&self.socket, self.opts.connect_timeout).await?;
+        self.request(&mut conn, method.into(), params, timeout)
+            .await
+    }
+
+    /// One request on `conn`, bounded by `timeout`.
+    async fn request<T: DeserializeOwned>(
+        &self,
+        conn: &mut Conn,
+        method: Method,
+        params: impl Serialize,
+        timeout: Duration,
+    ) -> Result<T, Error> {
         let params = serde_json::to_value(params)
             .map_err(|e| Error::internal(format!("cannot encode params: {e}")))?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = Request::new(id, method.clone(), params, self.opts.meta());
-        let mut conn = self.conn.lock().await;
-        let v = match tokio::time::timeout(timeout, roundtrip(&mut conn, &self.socket, &req)).await
-        {
+        let v = match tokio::time::timeout(timeout, roundtrip(conn, &self.socket, &req)).await {
             Err(_) => {
                 return Err(Error::new(
                     ErrorCode::DaemonNotRunning,
@@ -342,6 +368,90 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::DaemonNotRunning);
         assert_eq!(err.exit_code(), 4);
+    }
+
+    /// A daemon stand-in: answers `info` and `fast` at once, `slow` only
+    /// once `release` is notified; one request at a time per connection,
+    /// like the daemon.
+    fn fake_daemon(
+        listener: tokio::net::UnixListener,
+        release: std::sync::Arc<tokio::sync::Notify>,
+    ) {
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let release = release.clone();
+                tokio::spawn(async move {
+                    let mut conn = Framed::new(stream, LinesCodec::new());
+                    while let Some(Ok(line)) = conn.next().await {
+                        let req: Request = serde_json::from_str(&line).unwrap();
+                        let result = if req.method == Method::INFO {
+                            json!(DaemonInfo {
+                                version: client_version(),
+                                api_version: API_VERSION,
+                                workspace: None,
+                                pid: 1,
+                                start_time: 1,
+                                uptime_s: 1,
+                                started_at: chrono::Utc::now(),
+                            })
+                        } else {
+                            if req.method.as_str() == "slow" {
+                                release.notified().await;
+                            }
+                            json!({ "method": req.method })
+                        };
+                        let resp = serde_json::to_string(&Response::ok(req.id, result)).unwrap();
+                        if conn.send(resp).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_detached_call_does_not_hold_up_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.sock");
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        fake_daemon(tokio::net::UnixListener::bind(&p).unwrap(), release.clone());
+        let client = std::sync::Arc::new(
+            Client::connect(&p, ClientOptions::new("tui:test"))
+                .await
+                .unwrap(),
+        );
+        let short = Duration::from_millis(200);
+
+        // A long call on the client's connection keeps the next one waiting
+        // (for the connection: its own timeout has not even started).
+        let c = client.clone();
+        let slow =
+            tokio::spawn(async move { c.call::<Value>(Method::new("slow"), json!({})).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let queued = tokio::time::timeout(
+            short,
+            client.call_with_timeout::<Value>(Method::new("fast"), json!({}), short),
+        )
+        .await;
+        assert!(queued.is_err(), "queued behind the long call: {queued:?}");
+        release.notify_one();
+        assert_eq!(slow.await.unwrap().unwrap(), json!({ "method": "slow" }));
+
+        // The same long call detached: the client's connection stays free.
+        let c = client.clone();
+        let slow = tokio::spawn(async move {
+            c.call_detached::<Value>(Method::new("slow"), json!({}), CALL_TIMEOUT)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let fast: Value = client
+            .call_with_timeout(Method::new("fast"), json!({}), short)
+            .await
+            .unwrap();
+        assert_eq!(fast, json!({ "method": "fast" }));
+        release.notify_one();
+        assert_eq!(slow.await.unwrap().unwrap(), json!({ "method": "slow" }));
     }
 
     #[tokio::test]

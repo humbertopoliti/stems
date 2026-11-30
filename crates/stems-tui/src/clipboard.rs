@@ -52,13 +52,12 @@ pub fn command(env: impl Fn(&str) -> Option<String>) -> (&'static str, &'static 
 pub fn copy_with_command(text: String) {
     let (prog, args) = command(|k| std::env::var(k).ok());
     std::thread::spawn(move || {
-        let Ok(mut child) = Command::new(prog)
-            .args(args)
+        let mut cmd = Command::new(prog);
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
+            .stderr(Stdio::null());
+        let Ok(mut child) = stems_core::spawn::spawn(&mut cmd) else {
             return;
         };
         if let Some(mut stdin) = child.stdin.take() {

@@ -554,9 +554,32 @@ impl Channel {
     }
 }
 
+/// What [`track_cost`] reads of a [`Group`], computed once per channel
+/// (the cost is evaluated for many candidate orders).
+struct GroupShape {
+    ys: i64,
+    /// [`Group::rows`], ascending.
+    rows: Vec<i64>,
+    /// [`Group::span`].
+    span: (i64, i64),
+}
+
+impl GroupShape {
+    fn of(g: &Group) -> Self {
+        Self {
+            ys: g.ys,
+            rows: g.rows().into_iter().collect(),
+            span: g.span(),
+        }
+    }
+    fn has_row(&self, r: i64) -> bool {
+        self.rows.binary_search(&r).is_ok()
+    }
+}
+
 /// Crossing/overlap cost of a track order (`order[k]` = groups sharing
 /// track `k`).
-fn track_cost(groups: &[Group], order: &[Vec<usize>]) -> usize {
+fn track_cost(groups: &[GroupShape], order: &[Vec<usize>]) -> usize {
     const INF: usize = usize::MAX;
     let mut tx: Vec<Option<usize>> = vec![None; groups.len()];
     for (k, members) in order.iter().enumerate() {
@@ -565,15 +588,15 @@ fn track_cost(groups: &[Group], order: &[Vec<usize>]) -> usize {
         }
     }
     let mut cost = 0;
+    // (row, x range, is_source)
+    let mut hs: Vec<(i64, usize, usize, bool)> = Vec::new();
     for (a, ga) in groups.iter().enumerate() {
-        let rows_a = ga.rows();
-        // (row, x range, is_source)
-        let mut hs: Vec<(i64, usize, usize, bool)> = Vec::new();
+        hs.clear();
         match tx[a] {
             None => hs.push((ga.ys, 0, INF, false)),
             Some(t) => {
                 hs.push((ga.ys, 0, t, true));
-                for &r in &rows_a {
+                for &r in &ga.rows {
                     hs.push((r, t, INF, false));
                 }
             }
@@ -583,18 +606,16 @@ fn track_cost(groups: &[Group], order: &[Vec<usize>]) -> usize {
             if a == b {
                 continue;
             }
-            let (lo, hi) = gb.span();
-            let rows_b = gb.rows();
+            let (lo, hi) = gb.span;
             for &(r, x1, x2, is_src) in &hs {
                 if !(x1 < tb && tb < x2 && lo <= r && r <= hi) {
                     continue;
                 }
                 let b_src = r == gb.ys;
-                let b_tgt = rows_b.contains(&r);
+                let b_tgt = gb.has_row(r);
                 if !b_src && !b_tgt {
                     cost += 1; // plain crossing
-                } else if (is_src && !rows_a.contains(&r) && b_tgt) || (!is_src && b_src && !b_tgt)
-                {
+                } else if (is_src && !ga.has_row(r) && b_tgt) || (!is_src && b_src && !b_tgt) {
                     // A source line running into another group's target
                     // line (or the reverse) would read as a connection.
                     cost += 100;
@@ -638,13 +659,14 @@ fn assign_tracks(groups: &mut [Group]) -> usize {
         }
     }
     clusters.sort_by_key(|c| (groups[c[0]].span(), groups[c[0]].ys));
+    let shapes: Vec<GroupShape> = groups.iter().map(GroupShape::of).collect();
     let mut best = clusters.clone();
-    let mut best_cost = track_cost(groups, &best);
+    let mut best_cost = track_cost(&shapes, &best);
     if clusters.len() <= 6 {
         let mut idx: Vec<usize> = (0..clusters.len()).collect();
         loop {
             let perm: Vec<Vec<usize>> = idx.iter().map(|&k| clusters[k].clone()).collect();
-            let c = track_cost(groups, &perm);
+            let c = track_cost(&shapes, &perm);
             if c < best_cost {
                 best_cost = c;
                 best = perm;
@@ -664,7 +686,7 @@ fn assign_tracks(groups: &mut [Group]) -> usize {
             let mut improved = false;
             for i in 0..best.len() - 1 {
                 best.swap(i, i + 1);
-                let c = track_cost(groups, &best);
+                let c = track_cost(&shapes, &best);
                 if c < best_cost {
                     best_cost = c;
                     improved = true;
@@ -1251,27 +1273,32 @@ pub fn render_grid(layout: &Layout, opts: &RenderOptions<'_>) -> Grid {
                 .collect()
         })
         .collect();
+    // One pass over the cells: every box's bounds as (x0, y0, x1, y1),
+    // `y0` being the first row the node appears in.
+    let mut bounds: Vec<Option<(usize, usize, usize, usize)>> = vec![None; layout.nodes.len()];
+    for (y, row) in rows.iter().enumerate() {
+        for (x, c) in row.iter().enumerate() {
+            let Some(b) = c.node.and_then(|n| bounds.get_mut(n)) else {
+                continue;
+            };
+            match b {
+                Some((x0, _, x1, y1)) => {
+                    *x0 = (*x0).min(x);
+                    *x1 = (*x1).max(x);
+                    *y1 = (*y1).max(y);
+                }
+                None => *b = Some((x, y, x, y)),
+            }
+        }
+    }
     let mut boxes = Vec::new();
     for n in display_nodes(layout) {
-        let mut hit = rows.iter().enumerate().flat_map(|(y, r)| {
-            r.iter()
-                .enumerate()
-                .filter(move |(_, c)| c.node == Some(n))
-                .map(move |(x, _)| (x, y))
-        });
-        if let Some((x0, y0)) = hit.next() {
-            let (mut x1, mut y1) = (x0, y0);
-            let mut xmin = x0;
-            for (x, y) in hit {
-                xmin = xmin.min(x);
-                x1 = x1.max(x);
-                y1 = y1.max(y);
-            }
+        if let Some((x0, y0, x1, y1)) = bounds.get(n).copied().flatten() {
             boxes.push(BoxRect {
                 node: n,
-                x: xmin,
+                x: x0,
                 y: y0,
-                width: x1 - xmin + 1,
+                width: x1 - x0 + 1,
                 height: y1 - y0 + 1,
             });
         }

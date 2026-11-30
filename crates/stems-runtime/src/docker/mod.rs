@@ -544,7 +544,7 @@ pub async fn run_build_command(
     if cwd.is_dir() {
         cmd.current_dir(cwd);
     }
-    let mut child = match cmd.spawn() {
+    let mut child = match crate::spawn::spawn(cmd).await {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(RuntimeError::DockerUnavailable {

@@ -5,8 +5,10 @@
 //!   refused with `NOT_IMPLEMENTED`).
 //! * [`Tracker`] — the pure transition rules: probe outcomes in, actions
 //!   (`healthy`, `unhealthy`, `unknown`, `START_TIMEOUT`) out.
-//! * [`monitor`] — the per-stem task: probes every `interval` (never
-//!   overlapping: a tick that comes while a probe runs is skipped), keeps the
+//! * [`monitor`] — the per-stem task: probes every `interval`, or every
+//!   `healthy_interval` while the stem is healthy and its probes pass
+//!   ([`probe_period`]; never overlapping: the next probe is due one period
+//!   after the previous one started, at once if that is past), keeps the
 //!   last [`PROBE_HISTORY`] results in the cell's [`HealthLog`], and sends
 //!   the tracker's actions to the stem's actor ([`Cmd::Health`]), which is
 //!   the only writer of the state ([`on_health`]).
@@ -38,7 +40,6 @@ use stems_config::{
 use stems_core::health::{DegradedInputs, FLAP_WINDOW, degraded_text, derive_degraded};
 use stems_core::{Error, ErrorCode, StemState};
 use stems_runtime::{Handle, Runtime};
-use tokio::time::MissedTickBehavior;
 
 use super::Core;
 use super::actor::{Cmd, StemCell};
@@ -1015,8 +1016,10 @@ async fn monitor(
 ) {
     let mut tracker = Tracker::new(cfg, Instant::now());
     let deadline = tokio::time::Instant::from_std(tracker.start_deadline());
-    let mut tick = tokio::time::interval(health.interval.as_duration().max(MIN_INTERVAL));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let interval = health.interval.as_duration();
+    let healthy_interval = health.healthy_interval.map(|d| d.as_duration());
+    // The first probe runs at once.
+    let mut next = tokio::time::Instant::now();
     let current = |cell: &StemCell| {
         let info = cell.info();
         (info.generation == generation).then_some(info.state)
@@ -1024,7 +1027,7 @@ async fn monitor(
     loop {
         let starting = current(&cell) == Some(StemState::Starting) && !cfg.external;
         tokio::select! {
-            _ = tick.tick() => {}
+            () = tokio::time::sleep_until(next) => {}
             () = tokio::time::sleep_until(deadline), if starting => {
                 let last = cell.info().health.last(1).pop();
                 let r = ProbeResult {
@@ -1035,24 +1038,49 @@ async fn monitor(
                 };
                 act(&cell, generation, &cfg, Action::StartTimeout, r);
                 // Wait for the actor to act on it (it stops this task).
-                tick.tick().await;
+                tokio::time::sleep(interval.max(MIN_INTERVAL)).await;
                 continue;
             }
         }
         if current(&cell).is_none() {
             return;
         }
-        // Sequential: a probe never overlaps the previous one; ticks missed
-        // meanwhile are skipped.
+        // Sequential: a probe never overlaps the previous one. The next one
+        // is due one period after this one started (at once when the probe
+        // took longer than that).
+        let began = tokio::time::Instant::now();
         let r = prober.probe().await;
         let Some(state) = current(&cell) else {
             return;
         };
         cell.info().health.push(r.record());
-        if let Some(action) = tracker.on_result(state, r.outcome(), Instant::now()) {
+        let outcome = r.outcome();
+        next = began + probe_period(interval, healthy_interval, state, outcome);
+        if let Some(action) = tracker.on_result(state, outcome, Instant::now()) {
             act(&cell, generation, &cfg, action, r);
         }
     }
+}
+
+/// The time from the start of a probe to the start of the next one:
+/// `healthy_interval` when the probe passed and found the stem `healthy`,
+/// `interval` otherwise (starting, setup, seeding, unhealthy, unknown, and a
+/// healthy stem whose probe just failed), so that readiness, the
+/// confirmation of a failure (`retries`) and recovery keep the fast cadence
+/// and only a steady healthy stem is probed at the slow one. Without a
+/// `healthy_interval` there is one cadence. Never under [`MIN_INTERVAL`].
+pub fn probe_period(
+    interval: Duration,
+    healthy_interval: Option<Duration>,
+    state: StemState,
+    outcome: ProbeOutcome,
+) -> Duration {
+    let steady = state == StemState::Healthy && outcome == ProbeOutcome::Ok;
+    let period = match healthy_interval {
+        Some(slow) if steady => slow,
+        _ => interval,
+    };
+    period.max(MIN_INTERVAL)
 }
 
 /// Hand an action to the actor: `START_TIMEOUT` fails the start like a
@@ -1282,6 +1310,54 @@ mod tests {
             start_timeout: Duration::from_secs(5),
             external,
         }
+    }
+
+    #[test]
+    fn probe_period_is_slow_only_for_a_healthy_stem_whose_probe_passed() {
+        let fast = Duration::from_secs(2);
+        let slow = Duration::from_secs(30);
+        // (state, outcome) → slow?
+        let table = [
+            (Healthy, Pass, true),
+            // A failure is re-checked (`retries`) at the fast cadence.
+            (Healthy, Fail, false),
+            (Healthy, Cant, false),
+            // Readiness and recovery are never slowed down.
+            (Starting, Pass, false),
+            (Starting, Fail, false),
+            (Setup, Pass, false),
+            (Seeding, Pass, false),
+            (Unhealthy, Pass, false),
+            (Unhealthy, Fail, false),
+            (Unknown, Pass, false),
+            (Unknown, Cant, false),
+        ];
+        for (state, outcome, is_slow) in table {
+            let want = if is_slow { slow } else { fast };
+            assert_eq!(
+                probe_period(fast, Some(slow), state, outcome),
+                want,
+                "{state} {outcome:?}"
+            );
+            // Unset: one cadence.
+            assert_eq!(
+                probe_period(fast, None, state, outcome),
+                fast,
+                "{state} {outcome:?}"
+            );
+        }
+        // A `healthy_interval` shorter than `interval` is taken as written.
+        assert_eq!(
+            probe_period(slow, Some(fast), Healthy, Pass),
+            fast,
+            "shorter healthy_interval"
+        );
+        assert_eq!(probe_period(slow, Some(fast), Healthy, Fail), slow);
+        // Both are floored (a `0s` interval would spin).
+        let zero = Duration::ZERO;
+        assert_eq!(probe_period(zero, Some(zero), Healthy, Pass), MIN_INTERVAL);
+        assert_eq!(probe_period(zero, Some(slow), Starting, Fail), MIN_INTERVAL);
+        assert_eq!(probe_period(fast, Some(zero), Healthy, Pass), MIN_INTERVAL);
     }
 
     /// Feed a scripted sequence; the "actor" applies every action, and the

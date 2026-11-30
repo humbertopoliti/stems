@@ -420,7 +420,7 @@ impl ComposeRuntime {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let fut = cmd.output();
+        let fut = crate::spawn::output(cmd);
         let out = match timeout {
             Some(t) => match tokio::time::timeout(t, fut).await {
                 Ok(r) => r,
@@ -484,7 +484,7 @@ impl ComposeRuntime {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = match cmd.spawn() {
+        let mut child = match crate::spawn::spawn(cmd).await {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(RuntimeError::ComposeUnavailable {

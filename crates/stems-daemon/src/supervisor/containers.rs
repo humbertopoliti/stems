@@ -832,10 +832,12 @@ pub fn compose_warning(ws: &Workspace) -> Option<Error> {
     if stems.is_empty() {
         return None;
     }
-    let out = std::process::Command::new(stems_runtime::docker::docker_program())
-        .args(["compose", "version", "--format", "json"])
+    let mut cmd = std::process::Command::new(stems_runtime::docker::docker_program());
+    cmd.args(["compose", "version", "--format", "json"])
         .stdin(std::process::Stdio::null())
-        .output();
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = stems_core::spawn::output(&mut cmd);
     let problem = match out {
         Err(e) => format!("cannot run `docker` ({e})"),
         Ok(o) if !o.status.success() => format!(

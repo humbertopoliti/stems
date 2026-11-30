@@ -138,6 +138,7 @@ pub(crate) fn resolve_workspace(
     let root = ctx.root;
     let ws_env = scalars(&raw.env);
     let env_files_override = raw.env_files_override.unwrap_or(d::ENV_FILES_OVERRIDE);
+    let health_defaults = raw.health.clone().unwrap_or_default();
     let mut fatal = Vec::new();
 
     let scripts = raw
@@ -152,7 +153,15 @@ pub(crate) fn resolve_workspace(
     let mut stems = IndexMap::new();
     for (name, rs) in &raw.stems {
         let p = ConfigPath::root().key("stems").key(name);
-        match resolve_stem(name, rs, &ws_env, env_files_override, &p, ctx) {
+        match resolve_stem(
+            name,
+            rs,
+            &ws_env,
+            env_files_override,
+            &health_defaults,
+            &p,
+            ctx,
+        ) {
             Ok(s) => {
                 stems.insert(name.clone(), s);
             }
@@ -364,6 +373,7 @@ fn resolve_stem(
     rs: &RawStem,
     ws_env: &IndexMap<String, String>,
     env_files_override: bool,
+    health_defaults: &RawHealthDefaults,
     p: &ConfigPath,
     ctx: &mut Ctx<'_>,
 ) -> Result<Stem, Box<Diagnostic>> {
@@ -471,6 +481,7 @@ fn resolve_stem(
         name,
         kind,
         rs.health.as_ref(),
+        health_defaults,
         &ports,
         &p.key("health"),
         ctx,
@@ -802,10 +813,14 @@ fn resolve_outputs(
     out
 }
 
+/// A stem's health check. The cadence and threshold fields fall back to
+/// the workspace `health:` block (`ws`), then to the built-in defaults;
+/// also for a stem without a `health:` of its own.
 fn resolve_health(
     stem: &str,
     kind: StemType,
     raw: Option<&RawHealth>,
+    ws: &RawHealthDefaults,
     ports: &[Port],
     p: &ConfigPath,
     ctx: &mut Ctx<'_>,
@@ -872,11 +887,18 @@ fn resolve_health(
         insecure: h.insecure.unwrap_or(false),
         command: h.command,
         cwd: h.cwd,
-        interval: h.interval.unwrap_or(d::HEALTH_INTERVAL),
-        timeout: h.timeout.unwrap_or(d::HEALTH_TIMEOUT),
-        retries: h.retries.unwrap_or(d::HEALTH_RETRIES),
-        start_period: h.start_period.unwrap_or(d::HEALTH_START_PERIOD),
-        start_timeout: h.start_timeout.unwrap_or(d::HEALTH_START_TIMEOUT),
+        interval: h.interval.or(ws.interval).unwrap_or(d::HEALTH_INTERVAL),
+        healthy_interval: h.healthy_interval.or(ws.healthy_interval),
+        timeout: h.timeout.or(ws.timeout).unwrap_or(d::HEALTH_TIMEOUT),
+        retries: h.retries.or(ws.retries).unwrap_or(d::HEALTH_RETRIES),
+        start_period: h
+            .start_period
+            .or(ws.start_period)
+            .unwrap_or(d::HEALTH_START_PERIOD),
+        start_timeout: h
+            .start_timeout
+            .or(ws.start_timeout)
+            .unwrap_or(d::HEALTH_START_TIMEOUT),
     })
 }
 

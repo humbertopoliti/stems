@@ -121,6 +121,17 @@
         }
       ]
     },
+    "health": {
+      "description": "Defaults for every stem's health check (`interval`,\n`healthy_interval`, `timeout`, `retries`, `start_period`,\n`start_timeout`); a stem's own `health.<field>` wins.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HealthDefaults"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "config": {
       "description": "How the daemon handles config changes (`config.reload`, 33).",
       "anyOf": [
@@ -553,6 +564,77 @@
           "type": [
             "boolean",
             "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "HealthDefaults": {
+      "description": "Workspace `health:` block: defaults for every stem's health check. A\nstem's own `health.<field>` wins; what neither sets keeps the built-in\ndefault.",
+      "type": "object",
+      "properties": {
+        "interval": {
+          "description": "Time between probes while a stem is starting, unhealthy or failing.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "healthy_interval": {
+          "description": "Time between probes while a stem is healthy (default: `interval`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeout": {
+          "description": "Probe timeout.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retries": {
+          "description": "Consecutive failures before unhealthy.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start_period": {
+          "description": "Failures during this period after start are not counted.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "start_timeout": {
+          "description": "Give up on becoming healthy after this long.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
@@ -1763,7 +1845,18 @@
           ]
         },
         "interval": {
-          "description": "Probe interval.",
+          "description": "Probe interval: the time between probes while the stem is starting,\nunhealthy, or healthy with a failed probe being re-checked.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "healthy_interval": {
+          "description": "Time between probes while the stem is healthy (default: `interval`).\nRaise it to probe a running service less often without slowing\nreadiness detection.",
           "anyOf": [
             {
               "$ref": "#/$defs/Duration"

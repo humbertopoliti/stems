@@ -218,7 +218,7 @@ fn run_plan(p: &Plan) -> Result<i32, Error> {
     if let Some(d) = &p.cwd {
         cmd.current_dir(d);
     }
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut child = stems_core::spawn::spawn(&mut cmd).map_err(|e| {
         Error::new(
             ErrorCode::StartFailed,
             format!("cannot run `{}`: {e}", p.program),

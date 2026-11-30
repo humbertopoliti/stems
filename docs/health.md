@@ -29,14 +29,20 @@ Common parameters:
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `interval` | `2s` | time between probes (test and example workspaces use ≤ 500 ms) |
+| `interval` | `2s` | time between probes while the stem is starting, unhealthy, or healthy with a failing probe (test and example workspaces use ≤ 500 ms) |
+| `healthy_interval` | `interval` | time between probes while the stem is healthy and its probes pass ([below](#probing-a-healthy-stem-less-often)) |
 | `timeout` | `1s` | one probe's bound (connect/request/command; a command is killed) |
 | `retries` | `3` | failed probes in a row that make a healthy stem `unhealthy` (0 counts as 1) |
 | `start_period` | `0s` | failures in this period after the start do not count |
 | `start_timeout` | `60s` | a stem still `starting` after this is `failed` with `START_TIMEOUT` |
 
-Probes of one stem never overlap: they run one after the other, and a tick
-that comes while a probe still runs is skipped. `http` probes use `reqwest`
+Each of these five and `healthy_interval` can be given once for every stem
+in a workspace-level `health:` block; a stem's own value wins
+([below](#workspace-wide-defaults)).
+
+Probes of one stem never overlap: they run one after the other, the next
+one a period after the previous one *started* (at once when a probe took
+longer than the period; never less than 50 ms apart). `http` probes use `reqwest`
 with rustls (no native TLS) and a fresh connection each time; `command`
 probes run through the script runner with tag `health` in the stem's
 environment, without `script.*` events or run records.
@@ -45,6 +51,89 @@ environment, without `script.*` events or run records.
 logs <stem> --script health`) only when the probe fails or its outcome
 changes (pass → fail or fail → pass), followed by a `[stems] health check
 passed|failed (...)` line — a passing check every 2 s does not flood the log.
+
+## Probing a healthy stem less often
+
+A probe every 2 s is what makes `up` fast (a stem is `healthy` within one
+`interval` of being ready), but for a service that stays up all day it is
+an access-log line or a spawned command every 2 s. `healthy_interval` sets
+a second, slower cadence for a stem that is healthy:
+
+```yaml
+stems:
+  api:
+    type: process
+    command: npm run dev
+    health:
+      url: "http://localhost:8080/health"
+      interval: 1s            # while starting, unhealthy, or re-checking a failure
+      healthy_interval: 30s   # while healthy
+```
+
+The time to the next probe is `healthy_interval` only when the stem is
+`healthy` *and* the probe that just finished passed; in every other case
+(`starting`, `setup`, `seeding`, `unhealthy`, `unknown`, and a healthy stem
+whose probe just failed) it is `interval`. So:
+
+* readiness is as fast as before: a starting stem is probed every `interval`
+  (the first probe that passes is followed by one more at `interval`, then
+  the slow cadence);
+* a failure is confirmed quickly: the first failed probe of a healthy stem
+  switches to `interval` for the `retries` that follow. A stem that stops
+  answering is reported `unhealthy` at most
+  `healthy_interval + (retries - 1) × interval` (plus the probes' own
+  duration, at most `timeout` each) after it broke: 32 s above with the
+  default `retries: 3`, against 6 s at `interval: 2s` alone;
+* recovery is quick: an `unhealthy` stem is probed every `interval`.
+
+What it costs is that first term: a healthy stem that breaks is noticed up
+to `healthy_interval` later, and so are `restart.on_unhealthy`, the
+`degraded` flag of its dependants and `stems status`. A process that
+*exits* is still noticed at once (that is not a probe). Unset,
+`healthy_interval` is `interval`: one cadence, as before. It may be shorter
+than `interval`. `stems health` shows when each probe ran.
+
+For external stems it is the same rule: probed every `interval` while
+`unknown` or `unhealthy`, every `healthy_interval` while `healthy`.
+
+### Workspace-wide defaults
+
+A top-level `health:` block sets the cadence and thresholds of every stem's
+check at once: `interval`, `healthy_interval`, `timeout`, `retries`,
+`start_period` and `start_timeout` (nothing else: what to probe is each
+stem's own business).
+
+```yaml
+health:
+  healthy_interval: 30s     # every stem: one probe every 30 s once healthy
+  start_timeout: 2m
+
+stems:
+  api:   { type: process, command: npm run dev, health: { url: "http://localhost:8080/health" } }
+  db:    { type: docker, image: "postgres:16" }           # no health: of its own, same defaults
+  proxy: { type: process, command: ./proxy, health: { port: 8443, healthy_interval: 5s } }   # its own value wins
+```
+
+Per field, the first that is set wins: the stem's `health.<field>`, the
+workspace's `health.<field>`, the built-in default. It reaches every stem
+with a check: those without a `health:` block (the default `process` /
+`docker` check of their type) and external stems with one. Like every
+workspace-level key it can come from an included or extended file, a
+[configuration](config.md#configurations) or `stems.local.yaml` (to quieten
+the probes on your machine only: `health: { healthy_interval: 1m }`).
+`stems show <stem>` prints the values a stem ends up with.
+
+### Container healthchecks
+
+A `docker` check (the default of docker and compose stems) only asks Docker
+for the container's health status: the probe itself, the `HEALTHCHECK` of
+the image, runs inside the container on Docker's schedule, whatever
+`interval` and `healthy_interval` say. To run *that* less often, set the
+docker stem's [`healthcheck.interval`](docker.md#the-container) (a change
+of it recreates the container; for a compose stem it is the service's
+`healthcheck:` in the compose file). A `command` check of a
+container stem is a `docker exec` per probe, and follows `interval` /
+`healthy_interval` like any other.
 
 ## Transitions
 
@@ -161,6 +250,7 @@ last?}`).
 
 Twenty process stems probed over tcp every 200 ms keep the daemon under 10 %
 of one CPU (measured ~3 %; `tests/features/health/overhead.feature`, `@slow`); at the
-default 2 s interval the probe overhead is well under 1 %.
+default 2 s interval the probe overhead is well under 1 %, and less again
+with a `healthy_interval`.
 
 See also: [Lifecycle](lifecycle.md) · [Restart policies](restart.md) · [Watchdogs](watchdogs.md) · [What stems can do](features.md)

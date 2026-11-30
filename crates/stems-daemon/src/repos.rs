@@ -170,7 +170,7 @@ impl Git<'_> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let out = cmd.output().await.map_err(|e| {
+        let out = stems_runtime::spawn::output(cmd).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 git_not_installed(&self.ctx.git)
             } else {

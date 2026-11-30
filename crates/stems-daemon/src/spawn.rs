@@ -72,8 +72,7 @@ pub fn spawn_detached(binary: &Path, args: &[OsString], paths: &DaemonPaths) -> 
             Ok(())
         });
     }
-    let mut child = cmd
-        .spawn()
+    let mut child = stems_core::spawn::spawn(&mut cmd)
         .map_err(|e| spawn_err(binary, format!("cannot start daemon: {e}")))?;
     let pid = child.id();
     std::thread::Builder::new()

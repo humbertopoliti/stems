@@ -661,6 +661,17 @@ prove it (`tests/features/tui/panic-restore.feature`, run with
   `runner::{run_terminal, run_headless, exec}` execute `Cmd`s (`status`,
   `daemon_status`, `stem_config`, `events`, `health`) and feed results back
   as `Msg::Status` / `Msg::Rpc`.
+* The terminal loop (`runner::run_terminal`) does not draw a frame per
+  message. Input (keys, mouse, resize, signals) has its own queue, polled
+  before the background one (events, log records, RPC results) and
+  between two messages of a batch; queued messages are applied in batches
+  of at most 8 ms / 4096 messages; a frame is drawn right after input and
+  at most every 33 ms for background messages, with a last frame once
+  they stop. The policy is `stems_tui::pacing::Pacer` (no terminal, no
+  clock of its own). The graph view keeps the grid of the last frame
+  (`graph::GridCache`) while the layout, the glyphs and reasons, the zoom
+  and the area are unchanged. Timings with 150 stems and a full log ring:
+  `cargo test -p stems-tui --release perf:: -- --ignored --nocapture`.
 * Logs (29): `stems_tui::logs::LogPane` is a self-contained component
   (`push(LogRecord)`, `key(KeyEvent) -> PaneAction`, `render(frame, area,
   &PaneStyle)`) over a `LogRing` (20k lines, `search`); the Logs view and

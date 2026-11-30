@@ -210,6 +210,39 @@ pub fn group_exists(pgid: i32) -> bool {
     }
 }
 
+/// Most descriptors [`cloexec_inherited`] looks at when it cannot list the
+/// open ones and has to walk the descriptor table.
+const FD_WALK_MAX: i32 = 65_536;
+
+/// Mark every open descriptor above stderr close-on-exec. For a forked
+/// child, before `exec` (`pre_exec`): the program it becomes gets its stdio
+/// and nothing else of ours.
+///
+/// The standard library opens everything close-on-exec, but where there is
+/// no `pipe2` (macOS) it sets the flag after creating a pipe. A child forked
+/// by another thread in between inherits that pipe and holds it until it
+/// exits: the spawn the pipe belongs to (which reads it to learn whether its
+/// own `exec` worked) blocks for as long, and a reader of an output pipe
+/// never sees its end.
+///
+/// Async-signal-safe: system calls on stack memory, no allocation, no lock.
+pub fn cloexec_inherited() {
+    if !imp::cloexec_inherited() {
+        // SAFETY: plain system calls; a closed descriptor answers EBADF.
+        let max = unsafe { libc::getdtablesize() }.min(FD_WALK_MAX);
+        for fd in 3..max {
+            set_cloexec(fd);
+        }
+    }
+}
+
+fn set_cloexec(fd: i32) {
+    // SAFETY: fcntl(2) on a descriptor number; it touches no memory.
+    unsafe {
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+}
+
 /// Parse the port out of an address like `*:8080`, `127.0.0.1:80`, `[::1]:443`.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) fn port_from_addr(addr: &str) -> Option<u16> {

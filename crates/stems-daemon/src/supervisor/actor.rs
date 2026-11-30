@@ -400,9 +400,11 @@ impl StemCell {
         true
     }
 
-    /// Write this stem's record to the state store (deliverable 11): a
+    /// Put this stem's record in the state store (deliverable 11): a
     /// record while a unit is attached, none otherwise. Fields owned by other
-    /// deliverables (overlays, log file) are kept by the store.
+    /// deliverables (overlays, log file) are kept by the store. Memory only:
+    /// the store's writer thread brings the file up to date, and whoever
+    /// needs it there first awaits [`StateStore::flushed`](crate::state::StateStore::flushed).
     pub(crate) fn persist(&self, core: &Core) {
         let Some(store) = &core.state else { return };
         let rec = {
@@ -832,6 +834,13 @@ pub(crate) async fn spawn(
         let status = rt.wait(&h).await.unwrap_or(ExitStatus::UNKNOWN);
         let _ = tx.send(Cmd::Exited { generation, status });
     });
+    // The record of the new unit (pid, pgid, start time, ports) is on disk
+    // before the start goes on to readiness: a daemon killed after this
+    // point leaves a unit its successor adopts (`docs/recovery.md`). The
+    // store's writer thread does the I/O; starts in flight share its writes.
+    if let Some(store) = &core.state {
+        store.flushed().await;
+    }
     // Readiness.
     let target = WaitTarget {
         stem: stem.name.clone(),

@@ -42,19 +42,48 @@ ports are **orphans**: stems reports them and only kills them with consent.
 | `stamps` | script stamps (16), carried over from run to run |
 | `overlays.<stem>` | the overlay ledger (18): `[{dest, sha256, run_id, keep}]` for every file stems materialised into a codebase, written *before* the file; independent of `stems` (a `keep: true` record outlives its stem); carried over from run to run, and records of stems that did not survive a crash are cleaned on recovery ([overlays.md](overlays.md)) |
 
-**When it is written.** On every transition of a stem with a live unit
-(started, ready, stopping, stopped/failed — the entry is removed when the
-unit is gone), when ports are allocated (they are part of the entry), and when
-stamps or overlays change. A new daemon rewrites it once at startup, after
-recovery.
+**What changes it.** Every transition of a stem with a live unit (started,
+ready, stopping, stopped/failed — the entry is removed when the unit is
+gone), port allocation (ports are part of the entry), and every change of
+stamps or overlays. A new daemon rewrites it once at startup, after recovery.
 
-**How.** Atomically: the document goes to `state.json.tmp-<pid>` in the same
-directory, is `fsync`ed, renamed over `state.json`, and the directory is
-`fsync`ed. A reader — or the daemon started after a `kill -9` — sees either
-the previous or the next complete document, never a torn one; a leftover temp
-file is ignored. A file that does not parse (disk trouble, a hand edit) is
-renamed to `state.json.corrupt-<timestamp>` with a warning in `stemsd.log`
-and the daemon starts empty (the orphan scan then finds what was running).
+**How.** The daemon keeps the document in memory and one writer thread keeps
+the file up to date. A change marks the document dirty and wakes the writer;
+it does not wait for the disk, so a burst of transitions (a bulk `up`) is not
+slowed down by it. The writer starts at once (no delay), writes the latest
+document, and when more changed meanwhile writes once more: N changes in
+quick succession cost a few writes, and the file is never behind memory by
+more than the write in flight plus one. Each write is atomic: the document
+goes to `state.json.tmp-<pid>` in the same directory, is `fsync`ed, renamed
+over `state.json`, and the directory is `fsync`ed. A reader — or the daemon
+started after a `kill -9` — sees either the previous or the next complete
+document, never a torn one; a leftover temp file is ignored. A file that does
+not parse (disk trouble, a hand edit) is renamed to
+`state.json.corrupt-<timestamp>` with a warning in `stemsd.log` and the
+daemon starts empty (the orphan scan then finds what was running).
+
+**When the file is guaranteed current.** The daemon waits for the write
+where recovery or a reader depends on it:
+
+* the entry of a newly spawned unit (pid, process group, start time, ports)
+  is on disk before its start goes on to readiness, so before the stem can
+  be reported `healthy` and before `up`/`start`/`restart` answer;
+* an overlay's ledger record is on disk before the overlay file is written;
+* a state-changing request (`up`, `down`, `start`, `stop`, `restart`,
+  `adopt_orphans`, `stamps`, a script run, a config apply, ...) is answered
+  only once the file holds its outcome, so a command that follows — `daemon
+  status`, the orphan scan of `up` and `doctor` — reads a current file;
+* recovery ends with the rewritten file on disk before the socket serves;
+* shutdown writes the final document before the socket is removed and the
+  workspace lock released.
+
+Everything else — a `state` field changed by a health probe, a stamp
+recorded while a start is still running, the removal of the entry of a stem
+that exited by itself — reaches the file with the next write, typically
+within milliseconds. A `kill -9` in that window loses only such changes, and
+recovery does not depend on them: a stale entry of a dead process is dropped
+as `stem.recovered_dead`, an adopted stem is `healthy` whatever `state` said,
+a lost stamp runs `setup` once more.
 
 Only the daemon holding the workspace lock writes the file; the CLI only
 reads it (hints, `daemon status`, the orphan scan).
@@ -187,10 +216,11 @@ orphan remains (none found, or all killed/adopted); exit 3 `ORPHANS_FOUND`
 
 ## Limitations
 
-* A stem spawned in the instant between `fork` and the state write, when the
-  daemon is killed exactly then, is not recorded. It is an orphan matching
-  its start command (if it declares a port), so `stems doctor --orphans
-  --yes` removes it.
+* A stem spawned in the instant between `fork` and its entry reaching the
+  disk (at most the state write in flight plus one), when the daemon is
+  killed exactly then, is not recorded. It is an orphan matching its start
+  command (if it declares a port), so `stems doctor --orphans --yes` removes
+  it.
 * Stems without ports are invisible to the orphan scan.
 * Adopted processes lose their stdout/stderr pipe; a program that exits on
   `EPIPE` may die on its next write (it then shows as `failed`).

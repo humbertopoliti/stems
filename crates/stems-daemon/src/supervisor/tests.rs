@@ -1288,6 +1288,126 @@ async fn probes_drive_health_transitions_and_degraded_dependants() {
     sup.down(DownParams::default(), "t").await.unwrap();
 }
 
+/// A prober that fails its first `warmup` probes, then answers `!failing`,
+/// and records when each probe ran and what it answered.
+#[derive(Default)]
+struct CadenceProber {
+    warmup: std::sync::atomic::AtomicUsize,
+    failing: AtomicBool,
+    seen: Mutex<Vec<(std::time::Instant, bool)>>,
+}
+
+impl CadenceProber {
+    fn seen(&self) -> Vec<(std::time::Instant, bool)> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl probes::Prober for CadenceProber {
+    async fn probe(&self) -> probes::ProbeResult {
+        use std::sync::atomic::Ordering::SeqCst;
+        let t0 = std::time::Instant::now();
+        let warming = self
+            .warmup
+            .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        let ok = !warming && !self.failing.load(SeqCst);
+        self.seen.lock().unwrap().push((t0, ok));
+        if ok {
+            probes::ProbeResult::pass(t0, "scripted ok")
+        } else {
+            probes::ProbeResult::fail(t0, "scripted failure")
+        }
+    }
+}
+
+struct CadenceWaiter(Arc<CadenceProber>);
+
+#[async_trait::async_trait]
+impl Waiter for CadenceWaiter {
+    async fn wait_condition(&self, _t: &WaitTarget, _c: Condition) -> Result<(), Error> {
+        Err(Error::internal("probes() is true: never called"))
+    }
+    fn probes(&self) -> bool {
+        true
+    }
+    fn prober(&self, _t: &WaitTarget) -> Option<Arc<dyn probes::Prober>> {
+        Some(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn healthy_interval_slows_probes_only_while_healthy() {
+    use std::sync::atomic::Ordering::SeqCst;
+    // Fast cadence 50 ms, healthy cadence 800 ms: the bounds below sit far
+    // from both (a slow machine only makes probes rarer or later).
+    let yaml = "  db: { type: process, command: run, health: { type: tcp, port: 1, interval: 50ms, healthy_interval: 800ms, retries: 3 } }\n";
+    let prober = Arc::new(CadenceProber::default());
+    prober.warmup.store(4, SeqCst);
+    let events = Arc::new(EventBus::default());
+    let rt = Arc::new(FakeRuntime::default());
+    let mut reg = RuntimeRegistry::default();
+    reg.register(StemType::Process, rt.clone());
+    let sup = Supervisor::new(
+        events.clone(),
+        host(yaml),
+        reg,
+        Arc::new(CadenceWaiter(prober.clone())),
+    );
+    let res = sup.up(UpParams::default(), "cli:test").await.unwrap();
+    assert!(res.ok, "{res:?}");
+    until_state(&sup, "db", StemState::Healthy).await;
+
+    // Starting: the four failures and the first pass came at the fast
+    // cadence (the slow one would take 4 x 800 ms).
+    let seen = prober.seen();
+    let first_ok = seen.iter().position(|(_, ok)| *ok).unwrap();
+    assert_eq!(first_ok, 4, "{seen:?}");
+    let starting = seen[first_ok].0 - seen[0].0;
+    assert!(starting < Duration::from_millis(1600), "{starting:?}");
+
+    // Healthy: 1.7 s is 34 probes at the fast cadence, 2 or 3 at the slow one.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = prober.seen().len();
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    let steady = prober.seen().len() - before;
+    assert!((1..=8).contains(&steady), "{steady} probes while healthy");
+
+    // A failing probe is re-checked at the fast cadence: the three failures
+    // that make it unhealthy span about 100 ms (1.6 s at the slow one).
+    prober.failing.store(true, SeqCst);
+    until_state(&sup, "db", StemState::Unhealthy).await;
+    let seen = prober.seen();
+    let fails: Vec<std::time::Instant> = seen[first_ok..]
+        .iter()
+        .filter(|(_, ok)| !*ok)
+        .map(|(t, _)| *t)
+        .collect();
+    assert!(fails.len() >= 3, "{seen:?}");
+    let confirm = fails[2] - fails[0];
+    assert!(confirm < Duration::from_millis(800), "{confirm:?}");
+
+    // Unhealthy: still fast, so recovery is seen at once.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let failing = prober.seen().iter().filter(|(_, ok)| !*ok).count() - 4;
+    assert!(failing >= 4, "{failing} probes while unhealthy");
+    prober.failing.store(false, SeqCst);
+    until_state(&sup, "db", StemState::Healthy).await;
+    let seen = prober.seen();
+    let last_fail = seen.iter().rposition(|(_, ok)| !*ok).unwrap();
+    let recovery = seen[last_fail + 1].0 - seen[last_fail].0;
+    assert!(recovery < Duration::from_millis(400), "{recovery:?}");
+
+    // Healthy again: back to the slow cadence.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = prober.seen().len();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let steady = prober.seen().len() - before;
+    assert!(steady <= 5, "{steady} probes once healthy again");
+    sup.down(DownParams::default(), "t").await.unwrap();
+}
+
 #[tokio::test]
 async fn never_healthy_is_start_timeout_and_the_process_is_stopped() {
     let yaml = "  slow: { type: process, command: run, health: { type: tcp, port: 1, interval: 20ms, start_timeout: 200ms } }\n";

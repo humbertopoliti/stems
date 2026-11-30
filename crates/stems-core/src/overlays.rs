@@ -467,8 +467,8 @@ pub fn backup_file(dest: &Path, backup_dir: &Path, run_id: &str) -> io::Result<P
 /// --error-unmatch`). `None` when git is not installed or `codebase` is not
 /// inside a git work tree.
 pub fn is_git_tracked(codebase: &Path, rel: &Path) -> Option<bool> {
-    let out = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(codebase)
         .args(["ls-files", "--error-unmatch", "--"])
         .arg(rel)
@@ -477,9 +477,8 @@ pub fn is_git_tracked(codebase: &Path, rel: &Path) -> Option<bool> {
         .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
+        .stderr(Stdio::null());
+    let out = crate::spawn::status(&mut cmd).ok()?;
     match out.code() {
         Some(0) => Some(true),
         Some(1) => Some(false),

@@ -320,13 +320,14 @@ pub async fn run_helper_at(
     server: &str,
     timeout: Duration,
 ) -> Result<Option<DockerCredentials>, String> {
-    let mut child = tokio::process::Command::new(program)
-        .arg("get")
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.arg("get")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    let mut child = crate::spawn::spawn(cmd)
+        .await
         .map_err(|e| format!("cannot run {}: {e}", program.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
         // A helper that exits without reading stdin is fine.

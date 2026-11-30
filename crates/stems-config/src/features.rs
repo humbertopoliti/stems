@@ -390,9 +390,9 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         area: "supervision",
         name: "Health checks",
-        one_liner: "HTTP, TCP and command probes with retries, start periods and flapping detection; `stems health` shows the last results.",
+        one_liner: "HTTP, TCP and command probes with retries, start periods, a slower cadence once healthy, workspace-wide defaults and flapping detection; `stems health` shows the last results.",
         commands: &["stems health", "stems status"],
-        config_keys: &["stems.*.health"],
+        config_keys: &["stems.*.health", "health"],
         doc: "docs/health.md#probe-types",
     },
     Feature {
@@ -604,6 +604,10 @@ pub const CONFIG_KEYS: &[(&str, &str)] = &[
     ("agent", "guard rails for MCP clients (`stems mcp`)"),
     ("logs", "log rotation and retention"),
     ("metrics", "metrics sampling"),
+    (
+        "health",
+        "health check defaults for every stem (`health.healthy_interval`)",
+    ),
     (
         "config",
         "how the daemon handles config edits (`config.reload`)",

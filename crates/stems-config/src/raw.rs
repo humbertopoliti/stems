@@ -108,6 +108,10 @@ pub struct RawWorkspace {
     pub logs: Option<RawLogs>,
     /// Metrics sampling.
     pub metrics: Option<RawMetrics>,
+    /// Defaults for every stem's health check (`interval`,
+    /// `healthy_interval`, `timeout`, `retries`, `start_period`,
+    /// `start_timeout`); a stem's own `health.<field>` wins.
+    pub health: Option<RawHealthDefaults>,
     /// How the daemon handles config changes (`config.reload`, 33).
     pub config: Option<RawConfigSettings>,
     /// Desktop notifications when stems fail for good (34).
@@ -224,6 +228,27 @@ pub struct RawMetrics {
     pub interval: Option<Dur>,
     /// Persist samples to disk.
     pub persist: Option<bool>,
+}
+
+/// Workspace `health:` block: defaults for every stem's health check. A
+/// stem's own `health.<field>` wins; what neither sets keeps the built-in
+/// default.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "HealthDefaults")]
+pub struct RawHealthDefaults {
+    /// Time between probes while a stem is starting, unhealthy or failing.
+    pub interval: Option<Dur>,
+    /// Time between probes while a stem is healthy (default: `interval`).
+    pub healthy_interval: Option<Dur>,
+    /// Probe timeout.
+    pub timeout: Option<Dur>,
+    /// Consecutive failures before unhealthy.
+    pub retries: Option<u32>,
+    /// Failures during this period after start are not counted.
+    pub start_period: Option<Dur>,
+    /// Give up on becoming healthy after this long.
+    pub start_timeout: Option<Dur>,
 }
 
 /// `config:` block (33).
@@ -827,8 +852,13 @@ pub struct RawHealth {
     pub command: Option<String>,
     /// (command) Working directory, relative to the stem's codebase.
     pub cwd: Option<String>,
-    /// Probe interval.
+    /// Probe interval: the time between probes while the stem is starting,
+    /// unhealthy, or healthy with a failed probe being re-checked.
     pub interval: Option<Dur>,
+    /// Time between probes while the stem is healthy (default: `interval`).
+    /// Raise it to probe a running service less often without slowing
+    /// readiness detection.
+    pub healthy_interval: Option<Dur>,
     /// Probe timeout.
     pub timeout: Option<Dur>,
     /// Consecutive failures before unhealthy.

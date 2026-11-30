@@ -242,7 +242,7 @@ out of a partial apply stays pending until it restarts).
 | `outputs` | `outputs_changed` | no | restart (outputs are evaluated at start) |
 | new stem, or `enabled: true` again | `added` | no | start it if the last `up` covers it (every stem, or its profile/stems); otherwise just register it |
 | stem gone, or `enabled: false` | `removed` | no | stop it, clean its overlays, drop its state entry; a gone stem leaves `status`, a disabled one is listed as `disabled` |
-| `health` | `health_changed` | yes | restart the prober (a stem still `starting` keeps its readiness probe until its next start; an external stem is re-monitored) |
+| `health` (incl. `healthy_interval`, and the workspace `health:` defaults folded in) | `health_changed` | yes | restart the prober (a stem still `starting` keeps its readiness probe until its next start; an external stem is re-monitored) |
 | `watch` | `watch_changed` | yes | reconfigure the watchdog in place (`watch.reconfigured {rules}`) |
 | `scripts` (not `start`) | `scripts_changed` | yes | swap the definitions (the next run uses them) |
 | `limits` | `limits_changed` | yes | thresholds apply from the next sample |
@@ -320,6 +320,12 @@ plan, never a restart). Desktop notifications
 ([notifications.md](notifications.md)) read the applied config at every
 notification, so `notifications.enabled`, `debounce`, `cooldown` and
 `command` take effect as soon as the change is applied.
+
+The workspace `health:` block (defaults for every stem's check,
+[health.md](health.md#workspace-wide-defaults)) is not one of them: it is
+folded into each stem's resolved `health`, so a change to it is a
+`health_changed` of every stem whose check it changes (hot: the prober
+restarts with the new cadence), and nothing in `workspace`.
 
 ### Interplay with `up`, `start`, `restart`, `run`
 

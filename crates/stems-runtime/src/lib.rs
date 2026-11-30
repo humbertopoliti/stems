@@ -19,6 +19,7 @@ pub mod os;
 pub mod output;
 mod process;
 mod runtime;
+pub mod spawn;
 pub mod stale;
 
 pub use compose::{ComposeOptions, ComposeRuntime, ComposeSpec};

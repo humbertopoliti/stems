@@ -154,12 +154,12 @@ pub fn run(ctx: &Ctx, args: &UpgradeArgs) -> CommandOutput {
         return CommandOutput::data(data(false)).with_human(human);
     }
     // brew's own output goes to stderr so stdout stays the envelope.
-    let status = Command::new("brew")
-        .args(["upgrade", "stems"])
+    let mut cmd = Command::new("brew");
+    cmd.args(["upgrade", "stems"])
         .stdin(Stdio::null())
         .stdout(stderr_stdio())
-        .stderr(Stdio::inherit())
-        .status();
+        .stderr(Stdio::inherit());
+    let status = stems_core::spawn::status(&mut cmd);
     match status {
         Ok(s) if s.success() => CommandOutput::data(data(true))
             .with_human("stems upgraded (restart running daemons: `stems daemon stop`)\n"),
