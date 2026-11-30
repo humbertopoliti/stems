@@ -1360,6 +1360,55 @@ stems:
     }
 
     #[test]
+    fn probe_cadence_changes_are_hot_health_changes() {
+        let (_a, old) = load(BASE);
+        // The stem's own `healthy_interval`: like `interval`.
+        let (_b, new) = load(&BASE.replacen(
+            "interval: 200ms }",
+            "interval: 200ms, healthy_interval: 30s }",
+            1,
+        ));
+        let p = compute_plan(&old, &new, &BTreeMap::new());
+        let e = api(&p);
+        assert_eq!((e.action, e.hot), (A::HealthChanged, true), "{e:?}");
+        assert_eq!(e.changes, [A::HealthChanged]);
+        assert_eq!(e.fields, ["health"]);
+        let (_c, newer) = load(&BASE.replacen(
+            "interval: 200ms }",
+            "interval: 200ms, healthy_interval: 1m }",
+            1,
+        ));
+        let p = compute_plan(&new, &newer, &BTreeMap::new());
+        assert_eq!(api(&p).changes, [A::HealthChanged]);
+        // The workspace `health:` defaults: a health change of every stem
+        // they reach (`web` has no `health:` of its own), not a
+        // workspace-level one; a field the stem sets itself is not touched.
+        for (block, changed) in [
+            ("health: { healthy_interval: 30s }", &["api", "web"][..]),
+            ("health: { interval: 5s }", &["web"][..]),
+            (
+                "health: { retries: 9, start_timeout: 5m }",
+                &["api", "web"][..],
+            ),
+        ] {
+            let (_d, new) = load(&BASE.replacen("name: t\n", &format!("name: t\n{block}\n"), 1));
+            let p = compute_plan(&old, &new, &BTreeMap::new());
+            assert!(p.workspace.is_empty(), "{block}: {:?}", p.workspace);
+            for s in &p.stems {
+                if changed.contains(&s.name.as_str()) {
+                    assert_eq!(
+                        (s.action, s.hot, s.fields.as_slice()),
+                        (A::HealthChanged, true, &["health".to_string()][..]),
+                        "{block}: {s:?}"
+                    );
+                } else {
+                    assert_eq!(s.action, A::Unchanged, "{block}: {s:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_moved_port_restarts_the_stems_referring_to_it() {
         let (_a, old) = load(BASE);
         let (_b, new) = load(&BASE.replacen("port: 18001", "port: 18009", 1));

@@ -133,9 +133,15 @@ impl Ledger for StateStore {
     fn owned(&self, stem: &str, dest: &Path) -> Option<OverlayRecord> {
         self.overlays(stem).into_iter().find(|r| r.dest == dest)
     }
+    /// Recorded *and on disk* when this returns: [`write_rendered`] writes
+    /// the overlay file next, and a crash must never leave an unrecorded
+    /// one. (Blocks for the state write, like the file write that follows.)
     fn record(&self, stem: &str, rec: OverlayRecord) {
         self.record_overlay(stem, rec);
+        self.flush();
     }
+    /// Memory now, disk with the next write: a crash in between leaves the
+    /// record of a missing file, which cleanup treats as already gone.
     fn forget(&self, stem: &str, dest: &Path) {
         self.forget_overlay(stem, dest);
     }

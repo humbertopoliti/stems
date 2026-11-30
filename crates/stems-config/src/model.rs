@@ -618,6 +618,10 @@ pub struct Health {
     pub cwd: Option<String>,
     /// Interval.
     pub interval: Dur,
+    /// Interval between probes while the stem is healthy (`None`:
+    /// `interval`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthy_interval: Option<Dur>,
     /// Timeout.
     pub timeout: Dur,
     /// Retries.

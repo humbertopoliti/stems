@@ -14,6 +14,12 @@ logs.keep                                     3
 logs.ring                                     10000
 metrics.interval                              2s
 metrics.persist                               false
+health.interval                               2s
+health.healthy_interval                       <health.interval>
+health.timeout                                1s
+health.retries                                3
+health.start_period                           0s
+health.start_timeout                          1m
 config.reload.auto_apply                      false
 notifications.enabled                         true
 notifications.debounce                        2s
@@ -46,11 +52,12 @@ stems.<n>.health.type                         http if url, command if command, t
 stems.<n>.health.host                         localhost
 stems.<n>.health.port (tcp, grpc)             <the stem's first port>
 stems.<n>.health.status (http)                any 2xx
-stems.<n>.health.interval                     2s
-stems.<n>.health.timeout                      1s
-stems.<n>.health.retries                      3
-stems.<n>.health.start_period                 0s
-stems.<n>.health.start_timeout                1m
+stems.<n>.health.interval                     <health.interval>
+stems.<n>.health.healthy_interval             <health.healthy_interval>, else the stem's interval
+stems.<n>.health.timeout                      <health.timeout>
+stems.<n>.health.retries                      <health.retries>
+stems.<n>.health.start_period                 <health.start_period>
+stems.<n>.health.start_timeout                <health.start_timeout>
 stems.<n>.restart.policy                      on-failure
 stems.<n>.restart.max                         5
 stems.<n>.restart.window                      10m

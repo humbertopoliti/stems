@@ -199,8 +199,8 @@ async fn run(
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let mut child = cmd
-        .spawn()
+    let mut child = stems_runtime::spawn::spawn(cmd)
+        .await
         .map_err(|e| format!("cannot run {}: {e}", program.display()))?;
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
         // A notifier that never reads stdin must not block us.

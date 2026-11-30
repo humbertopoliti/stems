@@ -1085,6 +1085,56 @@ fn default_view_is_graph_for_several_stems_table_for_one() {
     assert_eq!(m.view, ViewKind::Table);
 }
 
+/// The grid kept between frames is rebuilt when anything it shows changes:
+/// the frame always equals the one a model without a cached grid draws.
+#[test]
+fn graph_grid_cache_follows_what_it_shows() {
+    fn check(m: &Model, w: u16, h: u16) -> String {
+        let cached = render_text(m, w, h);
+        let mut fresh = m.clone();
+        fresh.graph.grid_cache = Default::default();
+        assert_eq!(cached, render_text(&fresh, w, h));
+        cached
+    }
+    let mut m = graph_model();
+    let first = check(&m, 120, 40);
+    assert_eq!(check(&m, 120, 40), first, "unchanged: the same frame");
+    // A state change (glyph and reason line).
+    let mut e = event(9, "c", "starting", "failed");
+    e.reason = Some("exited with code 1".into());
+    update(&mut m, Msg::Event(Box::new(e)));
+    let failed = check(&m, 120, 40);
+    assert_ne!(failed, first);
+    assert!(failed.contains("exited with code 1"), "{failed}");
+    // Zoom, edge labels, ASCII, the area, focus mode.
+    m.graph.compact = Some(true);
+    let compact = check(&m, 120, 40);
+    assert_ne!(compact, failed);
+    m.graph.compact = None;
+    m.graph.edge_labels = true;
+    assert_ne!(check(&m, 120, 40), failed);
+    m.ascii = true;
+    check(&m, 120, 40);
+    check(&m, 40, 12);
+    m.graph.toggle_focus(Some("b"));
+    check(&m, 120, 40);
+    // A new stem set.
+    update(
+        &mut m,
+        Msg::Rpc(RpcResult::Graph {
+            names: vec!["a".into(), "z".into()],
+            result: Ok(vec![
+                crate::graph::GraphStem::from_config("a", &json!({"type": "process"})),
+                crate::graph::GraphStem::from_config(
+                    "z",
+                    &json!({"type": "process", "depends_on": ["a"]}),
+                ),
+            ]),
+        }),
+    );
+    assert!(check(&m, 120, 40).contains('z'));
+}
+
 #[test]
 fn graph_is_cached_on_the_stem_set() {
     let mut m = graph_model();

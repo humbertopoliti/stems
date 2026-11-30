@@ -155,7 +155,7 @@ pub fn run(ctx: &Ctx, args: &ComposeArgs) -> CommandOutput {
     if let Some(d) = t.file.as_deref().and_then(Path::parent) {
         cmd.current_dir(d);
     }
-    let mut child = match cmd.spawn() {
+    let mut child = match stems_core::spawn::spawn(&mut cmd) {
         Ok(c) => c,
         Err(e) => {
             return CommandOutput::failed(

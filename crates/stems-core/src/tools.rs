@@ -178,12 +178,11 @@ fn run_with_timeout(
     if let Some(dir) = cwd.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
+        .process_group(0);
+    let mut child = crate::spawn::spawn(&mut cmd)
         .map_err(|e| RunFailure::other(format!("could not run `{command}`: {e}")))?;
     let reader = |p: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {

@@ -31,6 +31,7 @@ pub mod render;
 pub mod restart;
 pub mod scriptargs;
 pub mod selection;
+pub mod spawn;
 pub mod stamps;
 pub mod status;
 pub mod tools;

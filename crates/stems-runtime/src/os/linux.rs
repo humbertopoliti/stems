@@ -7,6 +7,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{Listener, Probe, ProcInfo, StartTime};
 
+/// [`super::cloexec_inherited`] with `close_range(2)` and
+/// `CLOSE_RANGE_CLOEXEC` (Linux 5.11). False on an older kernel.
+pub(super) fn cloexec_inherited() -> bool {
+    // SAFETY: a system call on descriptor numbers; it touches no memory.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    r == 0
+}
+
 /// Parsed subset of `/proc/<pid>/stat`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Stat {

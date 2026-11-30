@@ -85,7 +85,7 @@ ends with a "See also" line drawn from it.
 
 | Feature | What it does | Commands | Config keys |
 |---|---|---|---|
-| [Health checks](health.md#probe-types) | HTTP, TCP and command probes with retries, start periods and flapping detection; `stems health` shows the last results. | `stems health`, `stems status` | `stems.*.health` |
+| [Health checks](health.md#probe-types) | HTTP, TCP and command probes with retries, start periods, a slower cadence once healthy, workspace-wide defaults and flapping detection; `stems health` shows the last results. | `stems health`, `stems status` | `stems.*.health`, `health` |
 | [Status](lifecycle.md#checking-states-in-scripts-status---expect) | One status model for every stem (healthy, degraded, failed, ...); `stems status --expect` waits for a state in scripts. | `stems status` | - |
 | [Restart policies](restart.md#policies) | Restart on failure with backoff, a restart window and `on_unhealthy`; the output tail of a failure is kept. | `stems status`, `stems restart` | `stems.*.restart` |
 | [Watchdogs](watchdogs.md) | File watchers that restart or rebuild a stem, run a script or signal it on change; pause and resume them. | `stems watch pause`, `stems watch resume`, `stems watch status` | `stems.*.watch` |
@@ -162,6 +162,7 @@ The comment block of a `stems init` template lists the same keys.
 | `agent` | guard rails for MCP clients (`stems mcp`) |
 | `logs` | log rotation and retention |
 | `metrics` | metrics sampling |
+| `health` | health check defaults for every stem (`health.healthy_interval`) |
 | `config` | how the daemon handles config edits (`config.reload`) |
 | `notifications` | desktop notifications when stems fail for good |
 | `daemon` | the daemon's own settings (`daemon.shutdown_timeout`) |

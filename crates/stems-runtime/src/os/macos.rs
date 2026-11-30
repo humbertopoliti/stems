@@ -124,18 +124,53 @@ pub(super) fn process_tree(pgid: i32) -> Vec<ProcInfo> {
     out
 }
 
+/// Descriptors listed in one call; a process with more walks its table.
+const FD_LIST_MAX: usize = 1024;
+
+/// [`super::cloexec_inherited`] from the list of open descriptors
+/// (`PROC_PIDLISTFDS`): one system call into a stack buffer. False when the
+/// list could not be read or did not fit.
+pub(super) fn cloexec_inherited() -> bool {
+    let mut fds = [libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    }; FD_LIST_MAX];
+    let entry = std::mem::size_of::<libc::proc_fdinfo>();
+    let size = (FD_LIST_MAX * entry) as libc::c_int;
+    // SAFETY: the kernel writes at most `size` bytes into `fds`, which is
+    // that large and lives on our stack.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if n <= 0 || n >= size {
+        return false;
+    }
+    for fd in fds.iter().take(n as usize / entry) {
+        if fd.proc_fd > 2 {
+            super::set_cloexec(fd.proc_fd);
+        }
+    }
+    true
+}
+
 fn lsof(args: &[&str]) -> String {
     let bin = if std::path::Path::new("/usr/sbin/lsof").exists() {
         "/usr/sbin/lsof"
     } else {
         "lsof"
     };
-    match Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    match stems_core::spawn::output(&mut cmd) {
         // lsof exits 1 when nothing matched; its stdout is still authoritative.
         Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
         Err(e) => {
@@ -172,12 +207,12 @@ pub(super) fn listeners_on_port(port: u16) -> Vec<Listener> {
 }
 
 pub(super) fn command_line(pid: i32) -> Option<String> {
-    let out = Command::new("/bin/ps")
-        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+    let mut cmd = Command::new("/bin/ps");
+    cmd.args(["-ww", "-o", "command=", "-p", &pid.to_string()])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = stems_core::spawn::output(&mut cmd).ok()?;
     if !out.status.success() {
         return None;
     }

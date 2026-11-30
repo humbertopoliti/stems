@@ -284,6 +284,80 @@ async fn direct_exec_without_shell() {
     assert_eq!(lines[0].1, "a b $HOME");
 }
 
+/// A unit gets its stdio and nothing else of ours. Without `pipe2` (macOS)
+/// every pipe of a spawn is inheritable for an instant; a unit forked by
+/// another thread in that instant used to keep its write end for life, and
+/// the spawn reading the pipe (to learn whether its `exec` worked) blocked
+/// until that unit exited: a start that never returned.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unit_holds_no_descriptor_of_ours_but_its_stdio() {
+    // A pipe as a concurrent spawn has it before it is made close-on-exec.
+    let mut fds = [0; 2];
+    // SAFETY: pipe(2) writes two descriptors into the array.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let [read, write] = fds;
+    let rt = ProcessRuntime::new();
+    let h = rt.start(&sh("exec sleep 30")).await.unwrap();
+    // SAFETY: closing a descriptor we own.
+    unsafe { libc::close(write) };
+    // The write end is closed here and the unit never had it: end of file
+    // now, not when the unit exits.
+    let hung_up = tokio::task::spawn_blocking(move || {
+        let mut p = libc::pollfd {
+            fd: read,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll(2) on one pollfd we own; then closing our descriptor.
+        let n = unsafe { libc::poll(&mut p, 1, 3000) };
+        unsafe { libc::close(read) };
+        n == 1
+    })
+    .await
+    .unwrap();
+    assert!(rt.is_alive(&h).await);
+    assert!(hung_up, "the unit holds a pipe it was only forked with");
+    rt.stop(&h, Duration::from_secs(2)).await.unwrap();
+    assert_group_empty(h.pgid()).await;
+}
+
+/// A spawn whose caller went away after it was handed to the blocking pool
+/// still forks; the child nobody will supervise is killed, not left behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawn_nobody_waits_for_leaves_no_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg("echo $$ > \"$1\"; exec sleep 30")
+        .arg("sh")
+        .arg(&pid_file)
+        .stdin(std::process::Stdio::null());
+    // Hold the fork lock, so the spawn is still to happen when its caller
+    // is dropped.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _fork = stems_core::spawn::fork_lock();
+        held_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+    });
+    held_rx.recv().unwrap();
+    let caller = tokio::spawn(stems_runtime::spawn::spawn(cmd));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    caller.abort();
+    assert!(caller.await.is_err_and(|e| e.is_cancelled()));
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Killed before or after it wrote its pid: either way it does not run.
+    if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+        let pid: i32 = pid.trim().parse().unwrap();
+        let alive = os::process_start_time(pid).is_some_and(|st| os::is_alive(pid, st));
+        assert!(!alive, "the abandoned child {pid} still runs");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn stdout_stderr_partial_lines_and_late_first_subscriber() {
     let rt = ProcessRuntime::new();

@@ -1634,8 +1634,9 @@ impl Supervisor {
         }
         // Overlays of stems that did not survive (18).
         self.cleanup_idle_overlays(&[], actor);
+        // On disk before the daemon serves: the new run id, what was adopted.
         if let Some(store) = &self.core.state {
-            store.flush();
+            store.flushed().await;
         }
         tracing::info!(adopted = ?report.adopted, dead = ?report.dead, "crash recovery done");
         report
@@ -1769,6 +1770,26 @@ impl Supervisor {
     }
 }
 
+/// Requests that change nothing the state file records: answered from
+/// memory without waiting for the file.
+fn is_query(method: &str) -> bool {
+    [
+        Method::STATUS,
+        Method::HEALTH,
+        Method::METRICS,
+        Method::OUTPUTS,
+        Method::OVERLAYS,
+        Method::STEM_ENV,
+        Method::STEM_CONFIG,
+        Method::SCRIPT_CATALOG,
+        Method::WATCH_STATUS,
+        Method::CONFIG_DIFF,
+        Method::REPOS_STATUS,
+    ]
+    .iter()
+    .any(|m| m.as_str() == method)
+}
+
 #[async_trait::async_trait]
 impl SupervisorHooks for Supervisor {
     async fn handle(
@@ -1884,6 +1905,15 @@ impl SupervisorHooks for Supervisor {
             },
             _ => return None,
         };
+        // A state-changing request is answered once the state file holds
+        // its outcome, so whoever reads the file after the reply (`daemon
+        // status`, the CLI's orphan scan, a daemon started after this one is
+        // killed) sees it. Queries do not wait for the disk.
+        if !is_query(method)
+            && let Some(store) = &self.core.state
+        {
+            store.flushed().await;
+        }
         Some(r)
     }
 

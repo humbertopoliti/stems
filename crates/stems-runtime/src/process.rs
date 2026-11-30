@@ -104,19 +104,26 @@ impl ProcessRuntime {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
-        // SAFETY: setsid(2) is async-signal-safe and touches no Rust state.
+        // SAFETY: setsid(2) and `cloexec_inherited` are async-signal-safe and
+        // touch no Rust state.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
+                // A unit lives long: it must not hold a descriptor of ours
+                // it was forked with by accident (another start's pipes).
+                os::cloexec_inherited();
                 Ok(())
             });
         }
-        let mut child = cmd.spawn().map_err(|source| RuntimeError::SpawnFailed {
-            command: spec.command.clone(),
-            source,
-        })?;
+        let mut child =
+            crate::spawn::spawn(cmd)
+                .await
+                .map_err(|source| RuntimeError::SpawnFailed {
+                    command: spec.command.clone(),
+                    source,
+                })?;
         let pid = child
             .id()
             .map(|p| p as i32)

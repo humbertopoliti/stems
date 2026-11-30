@@ -26,6 +26,7 @@ pub mod graph;
 pub mod logs;
 pub mod modals;
 pub mod model;
+pub mod pacing;
 pub mod prefs;
 pub mod runner;
 pub mod script;
@@ -98,5 +99,7 @@ macro_rules! assert_frame {
     }};
 }
 
+#[cfg(test)]
+mod perf;
 #[cfg(test)]
 mod tests;

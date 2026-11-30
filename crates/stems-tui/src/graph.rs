@@ -110,6 +110,47 @@ pub struct GraphState {
     /// Hard `depends_on` edges `(dependant, dependency)` of the last load
     /// (soft edges left out): the `r` confirmation's dependants.
     pub hard_edges: Vec<(String, String)>,
+    /// The grid of the last frame ([`render`] reuses it while nothing it
+    /// was built from changed).
+    pub grid_cache: GridCache,
+}
+
+/// Everything a drawn grid depends on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GridKey {
+    layout: Layout,
+    /// Glyph and reason of every node, in [`Layout::nodes`] order.
+    status: Vec<(Glyph, Option<String>)>,
+    unicode: bool,
+    edge_labels: bool,
+    zoom: Option<bool>,
+    /// The area the auto zoom decided for.
+    area: (u16, u16),
+}
+
+/// The grid [`render`] drew last and what it was built from. Routing the
+/// edges of a large graph costs milliseconds; between two frames the
+/// inputs rarely change. Not part of the state: every [`GridCache`] is
+/// equal to every other.
+#[derive(Clone, Default)]
+pub struct GridCache(std::cell::RefCell<Option<Box<(GridKey, Grid, bool)>>>);
+
+impl PartialEq for GridCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for GridCache {}
+
+impl std::fmt::Debug for GridCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.borrow().is_some() {
+            "GridCache(cached)"
+        } else {
+            "GridCache(empty)"
+        })
+    }
 }
 
 impl GraphState {
@@ -371,6 +412,18 @@ impl Widget for GraphWidget<'_> {
             return;
         }
         let (grid, _) = self.grid(area);
+        self.draw(&grid, area, buf);
+    }
+}
+
+impl GraphWidget<'_> {
+    /// Draw `grid` (this widget's [`GraphWidget::grid`] for `area`) into
+    /// `area`: what rendering the widget does, for a caller that already
+    /// has the grid (building it is the expensive part).
+    pub fn draw(&self, grid: &Grid, area: Rect, buf: &mut Buffer) {
+        if area.is_empty() {
+            return;
+        }
         let (vw, vh) = (usize::from(area.width), usize::from(area.height));
         let sel = self.selected.and_then(|n| grid.box_of(n));
         let ox = sel.map_or(0, |b| scroll(grid.width, vw, b.x, b.width));
@@ -505,7 +558,12 @@ pub fn render(model: &Model, f: &mut ratatui::Frame, area: Rect) {
         note(f, "no stems".to_string());
         return;
     }
-    let status = |name: &str| live(model, name);
+    let by_name: std::collections::HashMap<&str, &stems_api::StemStatus> =
+        model.stems.iter().map(|s| (s.name.as_str(), s)).collect();
+    let status = |name: &str| match by_name.get(name) {
+        Some(s) => (s.glyph, graph_reason(s.glyph, s.reason.as_deref())),
+        None => (Glyph::Stopped, None),
+    };
     let selected = model.selected.as_deref().and_then(|s| layout.node(s));
     let paused: Vec<NodeId> = model
         .stems
@@ -526,8 +584,25 @@ pub fn render(model: &Model, f: &mut ratatui::Frame, area: Rect) {
         .unicode(!model.ascii)
         .edge_labels(g.edge_labels)
         .compact(g.compact);
-    let (_, compact) = widget.grid(body);
-    f.render_widget(widget, body);
+    // The grid of the last frame, unless something it shows changed.
+    let key = GridKey {
+        layout: layout.clone(),
+        status: layout.nodes.iter().map(|n| status(&n.name)).collect(),
+        unicode: !model.ascii,
+        edge_labels: g.edge_labels,
+        zoom: g.compact,
+        area: (body.width, body.height),
+    };
+    let mut cache = g.grid_cache.0.borrow_mut();
+    if cache.as_ref().is_none_or(|c| c.0 != key) {
+        let (grid, compact) = widget.grid(body);
+        *cache = Some(Box::new((key, grid, compact)));
+    }
+    let Some((_, grid, compact)) = cache.as_deref() else {
+        return;
+    };
+    let compact = *compact;
+    widget.draw(grid, body, f.buffer_mut());
     f.render_widget(
         Paragraph::new(legend(model, compact, usize::from(area.width)))
             .style(Style::default().fg(Color::DarkGray)),

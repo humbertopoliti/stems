@@ -462,6 +462,9 @@ impl Daemon {
             d.stop_all().await;
         }
         daemon.logs.flush_all().await;
+        // The state file is current before the socket goes and the lock is
+        // released: the CLI and the next daemon read it from then on.
+        daemon.state.flushed().await;
         stop_tx.send_replace(true);
         let mut conns = accept.await.unwrap_or_default();
         match std::fs::remove_file(&paths.socket) {
